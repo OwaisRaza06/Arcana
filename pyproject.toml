@@ -1,0 +1,28 @@
+[project]
+name = "arcana"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "OwaisRaza06", email = "sydowaisraza@gmail.com" }
+]
+requires-python = ">=3.12, <3.15"
+dependencies = [
+    "fastapi>=0.165.0",
+    "pydantic>=2.14.4",
+    "sqlalchemy>=2.1.9",
+    "torch>=2.15.0",
+    "torchvision>=0.29.2",
+    "tqdm>=4.66.5",
+    "uvicorn>=0.55.0",
+]
+
+[project.scripts]
+arcana = "arcana:main"
+
+[[tool.uv.index]]
+url = "https://download.pytorch.org/whl/cpu"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
