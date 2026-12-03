@@ -1,7 +1,7 @@
 import torch
 import math 
 
-def train_model(model, dataloader, loss_fn, optimizer, epoch):
+def train_model(model, dataloader, loss_fn, optimizer, scheduler, epoch):
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     model.train()
     train_loss = 0
@@ -26,6 +26,8 @@ def train_model(model, dataloader, loss_fn, optimizer, epoch):
         train_acc += (pred_tokens == y).sum().item()
         total_tokens += y.numel()
 
+    if scheduler:
+        scheduler.step()
     avg_loss = train_loss/total_tokens
     avg_acc = train_acc/total_tokens
     perplexity = math.exp(avg_loss)
