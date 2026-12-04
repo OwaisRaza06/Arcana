@@ -11,3 +11,6 @@ wheels/
 
 # ignore jupyter notebooks
 *.ipynb
+
+# datasets
+datasets/
