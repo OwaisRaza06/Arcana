@@ -30,10 +30,10 @@ import torch
 def create_checkpoint(sub_dir_name, filename, model, optimizer, epoch, best_val_loss):
     p = Path('checkpoints')
     checkpoint_dir = p/sub_dir_name
-    checkpoint.mkdir(parents=True, exist_ok=True)
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
     checkpoint = {
         'model_state': model.state_dict(),
-        'optimizer_state': optimizer.state_dicct(),
+        'optimizer_state': optimizer.state_dict(),
         'epoch': epoch,
         'best_val_loss': best_val_loss
     }
