@@ -6,6 +6,7 @@ import torch.nn.functional as F
 class PositionalEncoding(nn.Module):
     def __init__(self, max_len, dmodel):
         super().__init__()
+        self.scale = math.sqrt(dmodel)
         positions = torch.arange(max_len).unsqueeze(1)
         div = torch.exp(torch.arange(0, dmodel, 2) * (-math.log(10000)/dmodel))
         penc = torch.zeros(1, max_len, dmodel)
@@ -14,7 +15,7 @@ class PositionalEncoding(nn.Module):
         self.register_buffer('penc', penc)
     def forward(self, x):
         x = x + self.penc[:, :x.shape[1], :]
-        return x
+        return x/self.scale
 
 class MultiHeadAttention(nn.Module):
     def __init__(self, dmodel, numheads, dropout):
@@ -28,9 +29,9 @@ class MultiHeadAttention(nn.Module):
 
     def forward(self, x):
         query, key, value = torch.chunk(self.qkv_proj(x), 3, dim=-1)
-        q = query.unflatten(-1, [self.numheads, self.dhead])
-        k = key.unflatten(-1, [self.numheads, self.dhead])
-        v = value.unflatten(-1, [self.numheads, self.dhead])
+        q = query.unflatten(-1, [self.numheads, self.dhead]).transpose(1,2)
+        k = key.unflatten(-1, [self.numheads, self.dhead]).transpose(1,2)
+        v = value.unflatten(-1, [self.numheads, self.dhead]).transpose(1,2)
         spda = F.scaled_dot_product_attention(q, k, v, dropout_p=self.dropout, is_causal=True)
         spda = spda.flatten(-2)
         return self.out_proj(spda)
@@ -52,13 +53,14 @@ class FFN(nn.Module):
 class TransformerBlock(nn.Module):
     def __init__(self, dmodel, numheads, dropout):
         super().__init__()
-        self.ln = nn.LayerNorm(dmodel)
+        self.ln1 = nn.LayerNorm(dmodel)
+        self.ln2 = nn.LayerNorm(dmodel)
         self.mha = MultiHeadAttention(dmodel, numheads, dropout)
         self.ffn = FFN(dmodel, dropout)
         
     def forward(self, x):
-        x = x + self.mha(self.ln(x))
-        x = x + self.ffn(self.ln(x))
+        x = x + self.mha(self.ln1(x))
+        x = x + self.ffn(self.ln2(x))
         return x
 
 class Transformer(nn.Module):
