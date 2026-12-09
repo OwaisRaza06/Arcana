@@ -1,4 +1,5 @@
 import math
+from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -33,8 +34,35 @@ class MultiHeadAttention(nn.Module):
         k = key.unflatten(-1, [self.numheads, self.dhead]).transpose(1,2)
         v = value.unflatten(-1, [self.numheads, self.dhead]).transpose(1,2)
         spda = F.scaled_dot_product_attention(q, k, v, dropout_p=self.dropout, is_causal=True)
-        spda = spda.flatten(-2)
+        spda = spda.transpose(1,2).flatten(-2)
         return self.out_proj(spda)
+
+class GroupQueryAttention(nn.Module):
+    def __init__(self, dmodel, numheads, g):
+        super().__init__()
+        self.g = g
+        self.dmodel = dmodel
+        self.numheads = numheads
+        assert dmodel%numheads == 0, f"dmodel {dmodel} can't be divided into {numheads} heads"
+        assert numheads%g == 0, f"can't divide {numheads} into {g} groups"
+        self.dhead = dmodel/numheads
+        self.wq = nn.Linear(dmodel, dmodel)
+        self.wk = nn.Linear(dmodel, self.dhead*g)
+        self.wv = nn.Linear(dmodel, self.dhead*g)
+    def forward(self, x):
+        B, T, C = x.shape
+        q = self.wq(x).unflatten(-1, [self.numheads, self.dhead]).transpose(1, 2).unflatten(1, [self.g, -1])   # (B, T, nh, dh)->transpose->(B, nh, T, dh)
+        k = self.wk(x).unflatten(-1, [self.g, self.dhead]).transpose(1, 2).unflatten(1, [self.g, -1])  # (B, T, g, dh)->transpose->(B, g, dh, T)
+        v = self.wv(x).unflatten(-1, [self.g, self.dhead]).transpose(1, 2).unflatten(1, [self.g, -1])  # (B, T, g, dh)->transpose->(B, g, T, dh)
+        qk = q@k
+        tril = torch.tril(torch.ones(T, T, device=qk.device))
+        self.register_buffer('tril', tril)
+        qk = qk.masked_fill(self.tril == 0, float('-inf')) * q.shape[-1]**-0.5
+        qk = F.softmax(qk, dim=-1)  
+        qkv = qk@v
+        qkv = qkv.flatten(1,2).transpose(1, 2).flatten(-2, -1)
+        return qkv
+
 
 class FFN(nn.Module):
     def __init__(self, dmodel, dropout):
