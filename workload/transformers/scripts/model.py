@@ -27,12 +27,24 @@ class MultiHeadAttention(nn.Module):
         self.dhead = dmodel//numheads
         self.qkv_proj = nn.Linear(dmodel, dmodel*3)
         self.out_proj = nn.Linear(self.dhead*numheads, dmodel)
+        self.register_buffer('k_cache', None)
+        self.register_buffer('v_cache', None)
 
-    def forward(self, x):
+    def forward(self, x, use_cache=True):
         query, key, value = torch.chunk(self.qkv_proj(x), 3, dim=-1)
         q = query.unflatten(-1, [self.numheads, self.dhead]).transpose(1,2)
         k = key.unflatten(-1, [self.numheads, self.dhead]).transpose(1,2)
         v = value.unflatten(-1, [self.numheads, self.dhead]).transpose(1,2)
+        
+        if use_cache:
+            if self.k_cache == None and self.v_cache == None:
+                self.k_cache = k
+                self.v_cache = v
+            else:
+                torch.concat([self.k_cache, k], dim=2)
+                torch.concat([self.v_cache, v], dim=2)
+                k, v = self.k_cache, self.v_cache
+
         spda = F.scaled_dot_product_attention(q, k, v, dropout_p=self.dropout, is_causal=True)
         spda = spda.transpose(1,2).flatten(-2)
         return self.out_proj(spda)
@@ -49,11 +61,24 @@ class GroupQueryAttention(nn.Module):
         self.wq = nn.Linear(dmodel, dmodel)
         self.wk = nn.Linear(dmodel, self.dhead*g)
         self.wv = nn.Linear(dmodel, self.dhead*g)
-    def forward(self, x):
+        self.register_buffer('k_cache', None)
+        self.register_buffer('v_cache', None)
+
+    def forward(self, x, use_cache):
         B, T, C = x.shape
         q = self.wq(x).unflatten(-1, [self.numheads, self.dhead]).transpose(1, 2).unflatten(1, [self.g, -1])   # (B, T, nh, dh)->transpose->(B, nh, T, dh)
         k = self.wk(x).unflatten(-1, [self.g, self.dhead]).transpose(1, 2).unflatten(1, [self.g, -1])  # (B, T, g, dh)->transpose->(B, g, dh, T)
         v = self.wv(x).unflatten(-1, [self.g, self.dhead]).transpose(1, 2).unflatten(1, [self.g, -1])  # (B, T, g, dh)->transpose->(B, g, T, dh)
+        
+        if use_cache:
+            if self.k_cache == None and self.v_cache == None:
+                self.k_cache = k
+                self.v_cache = v
+            else:
+                torch.concat([self.k_cache, k], dim=2)
+                torch.concat([self.v_cache, v], dim=2)
+                k, v = self.k_cache, self.v_cache
+        
         qk = q@k
         tril = torch.tril(torch.ones(T, T, device=qk.device))
         self.register_buffer('tril', tril)
@@ -79,25 +104,26 @@ class FFN(nn.Module):
         return x
 
 class TransformerBlock(nn.Module):
-    def __init__(self, dmodel, numheads, dropout):
+    def __init__(self, dmodel, numheads, dropout, use_cache):
         super().__init__()
+        self.use_cache = use_cache
         self.ln1 = nn.LayerNorm(dmodel)
         self.ln2 = nn.LayerNorm(dmodel)
         self.mha = MultiHeadAttention(dmodel, numheads, dropout)
         self.ffn = FFN(dmodel, dropout)
         
     def forward(self, x):
-        x = x + self.mha(self.ln1(x))
+        x = x + self.mha(self.ln1(x), self.use_cache)
         x = x + self.ffn(self.ln2(x))
         return x
 
 class Transformer(nn.Module):
-    def __init__(self, dmodel, numheads, dropout, max_len, vocab_size, num_blocks):
+    def __init__(self, dmodel, numheads, dropout, max_len, vocab_size, num_blocks, use_cache):
         super().__init__()
         self.emb = nn.Embedding(vocab_size, dmodel)
         self.penc = PositionalEncoding(max_len, dmodel)
         self.out_head = nn.Linear(dmodel, vocab_size)
-        self.blocks = nn.Sequential(*[TransformerBlock(dmodel, numheads, dropout) for _ in range(num_blocks)])
+        self.blocks = nn.Sequential(*[TransformerBlock(dmodel, numheads, dropout, use_cache) for _ in range(num_blocks)])
 
     def forward(self, x):
         x = self.emb(x)
