@@ -49,6 +49,10 @@ class MultiHeadAttention(nn.Module):
         spda = spda.transpose(1,2).flatten(-2)
         return self.out_proj(spda)
 
+    def reset_cache(self):
+        self.k_cache, self.v_cache = None, None
+        print('Cache Reset')
+
 class GroupQueryAttention(nn.Module):
     def __init__(self, dmodel, numheads, g):
         super().__init__()
@@ -57,17 +61,17 @@ class GroupQueryAttention(nn.Module):
         self.numheads = numheads
         assert dmodel%numheads == 0, f"dmodel {dmodel} can't be divided into {numheads} heads"
         assert numheads%g == 0, f"can't divide {numheads} into {g} groups"
-        self.dhead = dmodel/numheads
+        self.dhead = dmodel//numheads
         self.wq = nn.Linear(dmodel, dmodel)
         self.wk = nn.Linear(dmodel, self.dhead*g)
         self.wv = nn.Linear(dmodel, self.dhead*g)
-        self.register_buffer('k_cache', None)
-        self.register_buffer('v_cache', None)
+        self.register_buffer('k_cache', None, persistent=False)
+        self.register_buffer('v_cache', None, persistent=False)
 
     def forward(self, x, use_cache):
         B, T, C = x.shape
         q = self.wq(x).unflatten(-1, [self.numheads, self.dhead]).transpose(1, 2).unflatten(1, [self.g, -1])   # (B, T, nh, dh)->transpose->(B, nh, T, dh)
-        k = self.wk(x).unflatten(-1, [self.g, self.dhead]).transpose(1, 2).unflatten(1, [self.g, -1])  # (B, T, g, dh)->transpose->(B, g, dh, T)
+        k = self.wk(x).unflatten(-1, [self.g, self.dhead]).permute(0, 2, 3, 1).unflatten(1, [self.g, -1])  # (B, T, g, dh)->transpose->(B, g, dh, T)
         v = self.wv(x).unflatten(-1, [self.g, self.dhead]).transpose(1, 2).unflatten(1, [self.g, -1])  # (B, T, g, dh)->transpose->(B, g, T, dh)
         
         if use_cache:
@@ -81,12 +85,16 @@ class GroupQueryAttention(nn.Module):
         
         qk = q@k
         tril = torch.tril(torch.ones(T, T, device=qk.device))
-        self.register_buffer('tril', tril)
+        self.register_buffer('tril', tril, persistent=False)
         qk = qk.masked_fill(self.tril == 0, float('-inf')) * q.shape[-1]**-0.5
         qk = F.softmax(qk, dim=-1)  
         qkv = qk@v
         qkv = qkv.flatten(1,2).transpose(1, 2).flatten(-2, -1)
         return qkv
+
+    def reset_cache(self):
+        self.k_cache, self.v_cache = None, None
+        print('Cache Reset')
 
 
 class FFN(nn.Module):
@@ -103,31 +111,73 @@ class FFN(nn.Module):
         x = self.ffn(x)
         return x
 
-class TransformerBlock(nn.Module):
-    def __init__(self, dmodel, numheads, dropout, use_cache):
+class TransformerBlockWithMHA(nn.Module):
+    def __init__(self, dmodel, numheads, dropout):
         super().__init__()
-        self.use_cache = use_cache
         self.ln1 = nn.LayerNorm(dmodel)
         self.ln2 = nn.LayerNorm(dmodel)
         self.mha = MultiHeadAttention(dmodel, numheads, dropout)
         self.ffn = FFN(dmodel, dropout)
         
-    def forward(self, x):
-        x = x + self.mha(self.ln1(x), self.use_cache)
+    def forward(self, x, use_cache):
+        x = x + self.mha(self.ln1(x), use_cache)
         x = x + self.ffn(self.ln2(x))
         return x
 
-class Transformer(nn.Module):
-    def __init__(self, dmodel, numheads, dropout, max_len, vocab_size, num_blocks, use_cache):
+class TransformerBlockWithGQA(nn.Module):
+    def __init__(self, dmodel, numheads, dropout, g):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(dmodel)
+        self.ln2 = nn.LayerNorm(dmodel)
+        self.gqa = GroupQueryAttention(dmodel, numheads, g)
+        self.ffn = FFN(dmodel, dropout)
+        
+    def forward(self, x, use_cache):
+        x = x + self.gqa(self.ln1(x), use_cache)
+        x = x + self.ffn(self.ln2(x))
+        return x
+
+class TransformerMHA(nn.Module):
+    def __init__(self, dmodel, numheads, dropout, max_len, vocab_size, num_blocks):
         super().__init__()
         self.emb = nn.Embedding(vocab_size, dmodel)
         self.penc = PositionalEncoding(max_len, dmodel)
         self.out_head = nn.Linear(dmodel, vocab_size)
-        self.blocks = nn.Sequential(*[TransformerBlock(dmodel, numheads, dropout, use_cache) for _ in range(num_blocks)])
+        self.blocks = CustomSequential(*[TransformerBlockWithMHA(dmodel, numheads, dropout) for _ in range(num_blocks)])
 
-    def forward(self, x):
+    def forward(self, x, use_cache):
         x = self.emb(x)
         x = self.penc(x)
-        x = self.blocks(x)
+        x = self.blocks(x, use_cache)
         x = self.out_head(x)
+        return x
+
+    def reset_kv_cache(self):
+        for block in self.blocks:
+            block.mha.reset_cache()
+            
+
+class TransformerGQA(nn.Module):
+    def __init__(self, dmodel, numheads, dropout, max_len, vocab_size, num_blocks, g):
+        super().__init__()
+        self.emb = nn.Embedding(vocab_size, dmodel)
+        self.penc = PositionalEncoding(max_len, dmodel)
+        self.out_head = nn.Linear(dmodel, vocab_size)
+        self.blocks = CustomSequential(*[TransformerBlockWithGQA(dmodel, numheads, dropout, g) for _ in range(num_blocks)])
+
+    def forward(self, x, use_cache):
+        x = self.emb(x)
+        x = self.penc(x)
+        x = self.blocks(x, use_cache)
+        x = self.out_head(x)
+        return x
+
+    def reset_kv_cache(self):
+        for block in self.blocks:
+            block.gqa.reset_cache()
+
+class CustomSequential(nn.Sequential):
+    def forward(self, x, shared_param):
+        for module in self:
+            x = module(x, shared_param)
         return x
