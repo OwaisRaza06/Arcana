@@ -8,6 +8,23 @@ import torch
 import torch.nn.functional as F
 from _my_bpe import BPETokenizer
 
+def sample_token(next_token_logits, t, k, scheme='greedy'):
+    if scheme == 'greedy':
+        next_token = torch.argmax(next_token_logits, dim=-1, keepdim=True)
+    elif scheme == 'temp':
+        scaled_logits = next_token_logits/t     # t<1 -> decisive output, t>1 -> creative output
+        scaled_logits = F.softmax(scaled_logits)
+        next_token = torch.multinomial(scaled_logits, num_samples=1)
+    elif scheme == 'top-k':
+        top_k_v, top_k_i = torch.topk(next_token_logits, k)
+        next_token_logits = torch.where(next_token_logits < top_k_v[:, -1:], float('-inf'), next_token_logits)
+        next_token_logits = F.softmax(next_token_logits)
+        next_token = torch.multinomial(next_token_logits, num_samples=1)
+    else:
+        raise ValueError("Decoding scheme not supported. Choose from [greedy, temp, top-k]", scheme) 
+
+    return next_token 
+
 def generate(model, x, context_length, max_tokens, decoding='greedy', t=0.7, k=5, use_cache=True):
         """
         Generates tokens autoregressively.
@@ -20,37 +37,34 @@ def generate(model, x, context_length, max_tokens, decoding='greedy', t=0.7, k=5
             torch.Tensor: The input sequence concatenated with the generated tokens.
         """
         # Set to evaluation mode to disable dropout/batchnorm if any
+        current_pos = 0
         model.eval()
         with torch.no_grad():
             if use_cache:
+                model.reset_kv_cache()
                 x = x[:, -context_length:]
                 # prefill - populating KV cache using initial prompt
                 logits = model(x, use_cache)
                 next_token = torch.argmax(logits[:, -1, :], dim=-1, keepdim=True)
+                current_pos = x.shape[-1]
                 x = torch.cat([x, next_token], dim=1)
 
                 # decode - generaing further tokens using existing KV cache
                 for _ in range(max_tokens):
+
+                    # pruning cache if it has grown past context length
+                    if current_pos >= context_length:
+                        current_pos = model.prune_cache()
+
                     # Forward pass to get logits
                     logits = model(next_token, use_cache)
                     
                     # Get the logits for the last token in the sequence
                     next_token_logits = logits[:, -1, :] 
                     
-                    # Greedy decoding: pick the token with the highest logit
-                    if decoding == 'greedy':
-                        next_token = torch.argmax(next_token_logits, dim=-1, keepdim=True)
-                    elif decoding == 'temp':
-                        scaled_logits = next_token_logits/t     # t<1 -> decisive output, t>1 -> creative output
-                        scaled_logits = F.softmax(scaled_logits)
-                        next_token = torch.multinomial(scaled_logits, num_samples=1)
-                    elif decoding == 'top-k':
-                        top_k_v, top_k_i = torch.topk(next_token_logits, k)
-                        next_token_logits = torch.where(next_token_logits < top_k_v[:, -1:], float('-inf'), next_token_logits)
-                        next_token_logits = F.softmax(next_token_logits)
-                        next_token = torch.multinomial(next_token_logits, num_samples=1)
-                    else:
-                        raise ValueError("Decoding scheme not supported. Choose from [greedy, temp, top-k]", decoding)               
+                    # Sampling next token based on decoding scheme provided
+                    next_token = sample_token(next_token_logits, t, k, decoding)
+                                 
                     
                     # Append the predicted token to the sequence
                     x = torch.cat([x, next_token], dim=1)
@@ -64,20 +78,8 @@ def generate(model, x, context_length, max_tokens, decoding='greedy', t=0.7, k=5
                     # Get the logits for the last token in the sequence
                     next_token_logits = logits[:, -1, :] 
                     
-                    # Greedy decoding: pick the token with the highest logit
-                    if decoding == 'greedy':
-                        next_token = torch.argmax(next_token_logits, dim=-1, keepdim=True)
-                    elif decoding == 'temp':
-                        scaled_logits = next_token_logits/t     # t<1 -> decisive output, t>1 -> creative output
-                        scaled_logits = F.softmax(scaled_logits)
-                        next_token = torch.multinomial(scaled_logits, num_samples=1)
-                    elif decoding == 'top-k':
-                        top_k_v, top_k_i = torch.topk(next_token_logits, k)
-                        next_token_logits = torch.where(next_token_logits < top_k_v[:, -1:], float('-inf'), next_token_logits)
-                        next_token_logits = F.softmax(next_token_logits)
-                        next_token = torch.multinomial(next_token_logits, num_samples=1)
-                    else:
-                        raise ValueError("Decoding scheme not supported. Choose from [greedy, temp, top-k]", decoding)               
+                    # Sampling next token based on decoding scheme provided
+                    next_token = sample_token(next_token_logits, t, k, decoding)              
                     
                     # Append the predicted token to the sequence
                     x = torch.cat([x, next_token], dim=1)
