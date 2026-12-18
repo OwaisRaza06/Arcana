@@ -14,8 +14,9 @@ class PositionalEncoding(nn.Module):
         penc[0, :, 0::2] = torch.sin(positions*div)
         penc[0, :, 1::2] = torch.cos(positions*div)
         self.register_buffer('penc', penc)
-    def forward(self, x):
-        x = x + self.penc[:, :x.shape[1], :]
+    def forward(self, x, current_pos):
+        end_pos = current_pos + x.shape[1]
+        x = x + self.penc[:, current_pos:end_pos, :]
         return x/self.scale
 
 class MultiHeadAttention(nn.Module):
@@ -41,17 +42,17 @@ class MultiHeadAttention(nn.Module):
                 self.k_cache = k
                 self.v_cache = v
             else:
-                torch.concat([self.k_cache, k], dim=2)
-                torch.concat([self.v_cache, v], dim=2)
+                self.k_cache = torch.concat([self.k_cache, k], dim=2)
+                self.v_cache = torch.concat([self.v_cache, v], dim=2)
                 k, v = self.k_cache, self.v_cache
 
-        spda = F.scaled_dot_product_attention(q, k, v, dropout_p=self.dropout, is_causal=True)
+        # For decoding a single token no causal mask is needed because there are not future tokens and cache also contains previous tokens 
+        spda = F.scaled_dot_product_attention(q, k, v, dropout_p=self.dropout, is_causal=False if use_cache else True)
         spda = spda.transpose(1,2).flatten(-2)
         return self.out_proj(spda)
 
     def reset_cache(self):
         self.k_cache, self.v_cache = None, None
-        print('Cache Reset')
 
 class GroupQueryAttention(nn.Module):
     def __init__(self, dmodel, numheads, g):
@@ -79,14 +80,15 @@ class GroupQueryAttention(nn.Module):
                 self.k_cache = k
                 self.v_cache = v
             else:
-                torch.concat([self.k_cache, k], dim=2)
-                torch.concat([self.v_cache, v], dim=2)
+                self.k_cache = torch.concat([self.k_cache, k], dim=4)
+                self.v_cache = torch.concat([self.v_cache, v], dim=3)
                 k, v = self.k_cache, self.v_cache
         
         qk = q@k
         tril = torch.tril(torch.ones(T, T, device=qk.device))
         self.register_buffer('tril', tril, persistent=False)
-        qk = qk.masked_fill(self.tril == 0, float('-inf')) * q.shape[-1]**-0.5
+        if not use_cache:
+            qk = qk.masked_fill(self.tril == 0, float('-inf')) * q.shape[-1]**-0.5
         qk = F.softmax(qk, dim=-1)  
         qkv = qk@v
         qkv = qkv.flatten(1,2).transpose(1, 2).flatten(-2, -1)
@@ -94,7 +96,6 @@ class GroupQueryAttention(nn.Module):
 
     def reset_cache(self):
         self.k_cache, self.v_cache = None, None
-        print('Cache Reset')
 
 
 class FFN(nn.Module):
@@ -140,14 +141,16 @@ class TransformerBlockWithGQA(nn.Module):
 class TransformerMHA(nn.Module):
     def __init__(self, dmodel, numheads, dropout, max_len, vocab_size, num_blocks):
         super().__init__()
+        self.max_len = max_len
+        self._is_pruning = False
         self.emb = nn.Embedding(vocab_size, dmodel)
         self.penc = PositionalEncoding(max_len, dmodel)
         self.out_head = nn.Linear(dmodel, vocab_size)
         self.blocks = CustomSequential(*[TransformerBlockWithMHA(dmodel, numheads, dropout) for _ in range(num_blocks)])
 
-    def forward(self, x, use_cache):
+    def forward(self, x, use_cache, current_pos=0):
         x = self.emb(x)
-        x = self.penc(x)
+        x = self.penc(x, current_pos)
         x = self.blocks(x, use_cache)
         x = self.out_head(x)
         return x
@@ -155,19 +158,28 @@ class TransformerMHA(nn.Module):
     def reset_kv_cache(self):
         for block in self.blocks:
             block.mha.reset_cache()
-            
+        print('Cache Reset')
+
+    @torch.inference_mode()
+    def prune_cache(self, active_window, stride=64):
+        assert stride < self.max_len, print(f"stride should be less than context length, {stride}")
+        keep_window = self.max_len - stride
+        _ = self(active_window[:, -keep_window:], use_cache=True)
+        print('cache prunned and re-prefilled')
+        return keep_window            
 
 class TransformerGQA(nn.Module):
     def __init__(self, dmodel, numheads, dropout, max_len, vocab_size, num_blocks, g):
         super().__init__()
+        self.max_len = max_len
         self.emb = nn.Embedding(vocab_size, dmodel)
         self.penc = PositionalEncoding(max_len, dmodel)
         self.out_head = nn.Linear(dmodel, vocab_size)
         self.blocks = CustomSequential(*[TransformerBlockWithGQA(dmodel, numheads, dropout, g) for _ in range(num_blocks)])
 
-    def forward(self, x, use_cache):
+    def forward(self, x, use_cache, current_pos=0):
         x = self.emb(x)
-        x = self.penc(x)
+        x = self.penc(x, current_pos)
         x = self.blocks(x, use_cache)
         x = self.out_head(x)
         return x
@@ -175,6 +187,15 @@ class TransformerGQA(nn.Module):
     def reset_kv_cache(self):
         for block in self.blocks:
             block.gqa.reset_cache()
+        print('Cache Reset')
+
+    @torch.inference_mode()
+    def prune_cache(self, active_window, stride=64):
+        assert stride < self.max_len, print(f"stride should be less than context length, {stride}")
+        keep_window = self.max_len - stride
+        _ = self(active_window[:, -keep_window:], use_cache=True)
+        print('cache prunned and re-prefilled')
+        return keep_window  
 
 class CustomSequential(nn.Sequential):
     def forward(self, x, shared_param):
